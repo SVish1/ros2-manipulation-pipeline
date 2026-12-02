@@ -9,18 +9,23 @@ class SceneBroadcaster(Node):
     Publish the scene frames over TF2.
 
     Static frames (table, platform) plus a simulated object pose, standing in
-    for a perception system.
+    for a perception system. Set `publish_object` to false when the
+    object_detector node provides the object frame from camera images.
     """
 
     def __init__(self):
         super().__init__('scene_broadcaster')
+        self.declare_parameter('publish_object', True)
         self.static_broadcaster = StaticTransformBroadcaster(self)
         self.dynamic_broadcaster = TransformBroadcaster(self)
 
         self._publish_static_frames()
 
-        self.timer = self.create_timer(0.5, self._publish_object_pose)
-        self.get_logger().info('Scene broadcaster started.')
+        if self.get_parameter('publish_object').value:
+            self.timer = self.create_timer(0.5, self._publish_object_pose)
+            self.get_logger().info('Scene broadcaster started (simulated object pose).')
+        else:
+            self.get_logger().info('Scene broadcaster started (object from perception).')
 
     def _publish_static_frames(self):
         table_tf = TransformStamped()
