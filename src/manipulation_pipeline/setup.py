@@ -27,6 +27,8 @@ setup(
         'console_scripts': [
             'scene_broadcaster = manipulation_pipeline.scene_broadcaster:main',
             'pick_place_node = manipulation_pipeline.pick_place_node:main',
+            'synthetic_camera = manipulation_pipeline.synthetic_camera:main',
+            'object_detector = manipulation_pipeline.object_detector:main',
         ],
     },
 )
