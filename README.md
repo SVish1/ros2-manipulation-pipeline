@@ -2,17 +2,20 @@
 
 A ROS 2 (Humble) manipulation pipeline that drives a **Franka Emika Panda** arm through a full pick-and-place task using **MoveIt 2**. It can locate the object from **RGB-D camera images** (colour segmentation with OpenCV and depth deprojection), passes the pose on through **TF2**, tracks it in the MoveIt planning scene while carrying it, uses straight-line moves near the object, monitors every motion with timeouts, and recovers automatically when a step fails.
 
+The motions are packaged as reusable **robot skills exposed as ROS 2 actions**: `MoveToPose` in C++ and `Pick` / `Place` in Python, so a task is just a few skill calls.
+
 ![ROS 2 Humble](https://img.shields.io/badge/ROS_2-Humble-22314E?logo=ros)
 ![MoveIt 2](https://img.shields.io/badge/MoveIt-2-blue)
 ![Python](https://img.shields.io/badge/Python-3.10-3776AB?logo=python&logoColor=white)
+![C++](https://img.shields.io/badge/C%2B%2B-17-00599C?logo=cplusplus&logoColor=white)
 ![Docker](https://img.shields.io/badge/Docker-ready-2496ED?logo=docker&logoColor=white)
 ![OpenCV](https://img.shields.io/badge/OpenCV-vision-5C3EE8?logo=opencv&logoColor=white)
-![Tests](https://img.shields.io/badge/tests-45_unit_%2B_lint-brightgreen?logo=pytest&logoColor=white)
+[![CI](https://github.com/SVish1/ros2-manipulation-pipeline/actions/workflows/ci.yml/badge.svg)](https://github.com/SVish1/ros2-manipulation-pipeline/actions/workflows/ci.yml)
 
 <p align="center">
   <img src="docs/media/pick_and_place.gif" alt="Panda arm picking up a cube and placing it on a platform in RViz" width="640">
   <br>
-  <sub>Recorded from an actual run of this pipeline in RViz (MoveIt 2 with ros2_control mock hardware), shown at 1.5× speed. The cube is a MoveIt collision object: <b>green</b> while it is in the world, <b>purple</b> while it is attached to the gripper. <a href="docs/media/pick_and_place.mp4">MP4 version</a></sub>
+  <sub>Recorded from an actual run of the single-node version (<code>pick_place_node</code>) in RViz (MoveIt 2 with ros2_control mock hardware), shown at 1.5× speed. The cube is a MoveIt collision object: <b>green</b> while it is in the world, <b>purple</b> while it is attached to the gripper. <a href="docs/media/pick_and_place.mp4">MP4 version</a></sub>
 </p>
 
 ![Grasp, carry and place stages](docs/media/sequence.png)
@@ -30,6 +33,8 @@ A ROS 2 (Humble) manipulation pipeline that drives a **Franka Emika Panda** arm 
 - **Monitored execution:** every motion, gripper and planning-scene call has a timeout on both goal acceptance and result. If the result times out, the goal is actively cancelled so the arm never runs unsupervised.
 - **Automatic recovery:** when a motion fails, the arm returns to a safe home pose and retries. If retries run out, the sequence stops cleanly with a clear log message instead of continuing from an unknown state.
 - **Tested without a robot:** 26 pytest unit tests with mocked action servers, planning-scene service and TF buffer, plus clean ament `flake8`, `pep257` and copyright checks.
+- **Reusable skills as ROS 2 actions:** `MoveToPose` (C++, `rclcpp_action`), `Pick` and `Place` (Python) with feedback, cancellation that reaches MoveIt, and preconditions. See [Robot skills](#robot-skills-as-ros-2-actions).
+- **Continuous integration:** GitHub Actions builds all three packages and runs the C++ and Python tests on ROS 2 Humble for every push and pull request.
 - **Reproducible environment:** a Dockerfile installs ROS 2 Humble, MoveIt 2, the Panda MoveIt config and ros2_control.
 
 ## Architecture
@@ -124,6 +129,35 @@ Every motion goes through `_move_with_recovery()`: straight-line moves first fal
 ```
 </details>
 
+## Robot skills as ROS 2 actions
+
+The first version of this project was one node with a hard-coded 12-step sequence. It worked, but nothing in it could be reused: a different task meant copying the node and editing the steps. So I split it into skills. Each skill is a ROS 2 action that any node (or `ros2 action send_goal`) can call:
+
+| Skill | Action | Written in | What it does |
+|-------|--------|------------|--------------|
+| `MoveToPose` | `/skills/move_to_pose` | C++ (`rclcpp_action`) | Moves the flange to a pose through MoveIt's `move_group`. It owns the planner choice (Pilz `LIN` or OMPL), the timeout, the `LIN` → OMPL fallback and cancellation. |
+| `Pick` | `/skills/pick` | Python | Looks up the object frame, adds the object to the planning scene, then opens, approaches, descends, grasps, attaches and retreats. |
+| `Place` | `/skills/place` | Python | Approaches the target surface, descends, releases, detaches and retreats. |
+
+```
+                Pick / Place                     MoveToPose                      MoveGroup
+task_runner ─────────────────▶ pick_place_skills ──────────▶ move_to_pose_server ──────────▶ MoveIt move_group
+     │                            (Python)          ▲           (C++)
+     └─────────── MoveToPose (return home) ─────────┘
+                                     │ GripperCommand, /apply_planning_scene
+                                     ▼
+                          gripper controller, planning scene
+```
+
+The action definitions are in [`manipulation_interfaces`](src/manipulation_interfaces/action). All skills follow the same rules:
+
+- **Feedback:** `Pick` and `Place` report the current step (for example `3/6 descend-pick`), `MoveToPose` reports its state and the elapsed time.
+- **Cancellation all the way down:** cancelling `Pick` cancels the `MoveToPose` goal it is waiting on, and `MoveToPose` cancels the MoveIt goal, so the arm really stops. A cancel is only acted on once the inner goal has been accepted, so no motion can start after a skill has already returned.
+- **Preconditions:** `Place` is rejected while nothing is held, `Pick` while the hand is full, and only one skill runs at a time because there is one arm. `MoveToPose` rejects goals while `move_group` isn't available.
+- **Retries:** a failed move is retried once after a recovery move home. This logic now lives in one place instead of in every step.
+
+With the skills, the whole task in [`task_runner.py`](src/manipulation_pipeline/manipulation_pipeline/task_runner.py) is three calls: pick the `object` frame, place it on the `platform` frame, move home. The step lists themselves are plain Python in [`skill_steps.py`](src/manipulation_pipeline/manipulation_pipeline/skill_steps.py) and use the same tuned heights and TCP offset as the single node.
+
 ## Engineering challenges
 
 **1. Executor deadlock.** In an early version, action results sometimes never arrived and motions timed out even though MoveIt had finished them. The cause was *double-spinning*: `rclpy.spin_until_future_complete()` was called inside a timer callback that an outer `rclpy.spin()` was already driving, so the same node was being spun by two executors at once, which starved action responses. The fix was to remove the outer spin. A short `spin_once` loop lets the TF buffer fill up, and then the sequence runs synchronously, with each future spun to completion by its own call.
@@ -135,6 +169,8 @@ Every motion goes through `_move_with_recovery()`: straight-line moves first fal
 - OMPL plans in joint space, so its "vertical" descents swept the fingers sideways into the cube.
 
 I tightened the tolerance to 5 mm and switched the moves next to the object to Pilz `LIN` straight lines. Pilz then sometimes rejected its own paths for exceeding joint acceleration limits (it reported 1.88 against a limit of 1.875). I gave straight-line moves a separate, lower speed scaling and an automatic OMPL fallback. **Result: 10 out of 10 consecutive runs completed, with zero collisions** (one needed a single retry right after a cold start).
+
+**4. Waiting inside an action server.** I fixed the deadlock in challenge 1 by never spinning inside a callback. But an action server's execute callback *is* a callback, so the skills can't use `spin_until_future_complete()` at all. The skill server runs on a `MultiThreadedExecutor` with a reentrant callback group, and the execute callback simply waits: [`waiting.py`](src/manipulation_pipeline/manipulation_pipeline/waiting.py) polls the future with a timeout and checks for cancel requests, while another executor thread delivers the responses. In C++, each `MoveToPose` goal runs in its own thread and waits on the `rclcpp_action` futures while the executor keeps spinning.
 
 ## Testing
 
@@ -154,9 +190,20 @@ The action clients and service client are mocked, so the tests run without MoveI
 
 [`test_vision.py`](src/manipulation_pipeline/test/test_vision.py) and [`test_object_detector.py`](src/manipulation_pipeline/test/test_object_detector.py) add 19 tests for the vision part: camera model round trips, blob selection, top-face filtering, missing depth pixels, image-message conversion (`bgr8`, `rgb8`, `32FC1`, `16UC1`), and the estimated 3D position against ground truth for several object positions (within 3 mm), including with depth noise.
 
+The skills have their own tests:
+
+| File | What's verified |
+|------|-----------------|
+| [`test_move_to_pose_server.cpp`](src/manipulation_skills/test/test_move_to_pose_server.cpp) (gtest, 7) | Runs the C++ skill against a **fake `move_group` action server**: success, `LIN` → OMPL fallback, no fallback when it isn't allowed, cancel passed on to MoveIt, timeout cancels MoveIt, second goal rejected while the arm is busy, goal without a frame rejected |
+| [`test_move_goal_builder.cpp`](src/manipulation_skills/test/test_move_goal_builder.cpp) (gtest, 5) | Planner and scaling choice, position and orientation constraints on the flange |
+| [`test_skill_server.py`](src/manipulation_pipeline/test/test_skill_server.py) (15) | Preconditions, step order and feedback, flange targets and linear flags sent to `MoveToPose`, gripper width from the object size, retry with recovery home, cancel between steps and during a move, place height, held-object state |
+| [`test_skill_steps.py`](src/manipulation_pipeline/test/test_skill_steps.py), [`test_waiting.py`](src/manipulation_pipeline/test/test_waiting.py) (12) | Step geometry and the future-waiting helper |
+
+GitHub Actions ([`ci.yml`](.github/workflows/ci.yml)) builds everything in a `ros:humble-ros-base` container and runs all tests:
+
 ```
-$ colcon test --packages-select manipulation_pipeline && colcon test-result --verbose
-Summary: 29 tests, 0 errors, 0 failures, 1 skipped
+$ colcon test && colcon test-result --verbose
+Summary: 89 tests, 0 errors, 0 failures, 1 skipped
 ```
 
 ## Getting started
@@ -202,31 +249,58 @@ ros2 run manipulation_pipeline pick_place_node
 
 Add an *Image* display for `/camera/color/image_raw` in RViz to see the camera view. `synthetic_camera` takes `object_xyz`, `camera_xyz` and `depth_noise_std` parameters, so the cube can be moved without touching the detector.
 
-### 5. Run the tests
+### 5. Or run it with the skills
 
 ```bash
-colcon test --packages-select manipulation_pipeline
+ros2 launch manipulation_pipeline skills.launch.py        # add use_vision:=true for the camera
+ros2 run manipulation_pipeline task_runner
+```
+
+A skill can also be called on its own:
+
+```bash
+ros2 action send_goal --feedback /skills/pick manipulation_interfaces/action/Pick "{object_frame: object}"
+ros2 action send_goal --feedback /skills/place manipulation_interfaces/action/Place "{target_frame: platform}"
+```
+
+### 6. Run the tests
+
+```bash
+colcon test
 colcon test-result --verbose
 ```
 
 ## Tech stack
 
-**ROS 2 Humble** · **OpenCV** · **NumPy** · **MoveIt 2** (OMPL, Pilz industrial motion planner, planning scene) · **TF2** · **ros2_control** · **rclpy action and service clients** · **Python 3** · **pytest / unittest.mock** · **Docker** · **colcon / ament_python**
+**ROS 2 Humble** · **C++17 / rclcpp_action** · **OpenCV** · **NumPy** · **MoveIt 2** (OMPL, Pilz industrial motion planner, planning scene) · **TF2** · **ros2_control** · **rclpy action and service clients** · **Python 3** · **pytest / unittest.mock** · **GoogleTest** · **GitHub Actions** · **Docker** · **colcon / ament_python**
 
 ## Project structure
 
 ```
 ros2-manipulation-pipeline/
 ├── Dockerfile
+├── .github/workflows/ci.yml        # build and test on ROS 2 Humble
 ├── docs/media/                     # demo GIF/MP4 and stills
+├── src/manipulation_interfaces/    # MoveToPose, Pick, Place action definitions
+├── src/manipulation_skills/        # C++ MoveToPose skill server + gtests
+│   ├── src/move_to_pose_server.cpp
+│   ├── src/move_goal_builder.cpp
+│   └── test/
 └── src/manipulation_pipeline/
+    ├── launch/skills.launch.py     # skill servers + scene (+ camera with use_vision:=true)
     ├── manipulation_pipeline/
-    │   ├── pick_place_node.py      # state machine, MoveIt goals, planning scene, recovery
+    │   ├── skill_server.py         # Pick and Place action servers
+    │   ├── skill_steps.py          # step lists and grasp geometry
+    │   ├── task_runner.py          # pick, place, home as skill calls
+    │   ├── waiting.py              # wait for futures inside execute callbacks
+    │   ├── scene.py                # planning-scene messages
+    │   ├── pick_place_node.py      # single-node version: state machine, recovery
     │   ├── scene_broadcaster.py    # TF2 scene (table, platform, optional simulated object)
     │   ├── vision.py               # segmentation, top-face filter, deprojection, RGB-D renderer
     │   ├── synthetic_camera.py     # simulated RGB-D camera node
     │   └── object_detector.py      # vision node, publishes the object frame
     ├── test/
+    │   ├── test_skill_server.py    # skill tests with mocked action clients
     │   ├── test_pick_place_node.py # unit tests with mocked MoveIt interfaces
     │   ├── test_vision.py          # detection and 3D localisation accuracy
     │   ├── test_object_detector.py # image message conversion
