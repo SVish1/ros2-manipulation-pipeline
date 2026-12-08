@@ -1,0 +1,15 @@
+# Place the object that is currently held on a surface published as a TF frame.
+# The goal is rejected if no object is held.
+
+# Goal
+string target_frame
+---
+# Result
+bool success
+string failed_step
+string message
+---
+# Feedback
+string current_step
+uint8 step_index
+uint8 step_count

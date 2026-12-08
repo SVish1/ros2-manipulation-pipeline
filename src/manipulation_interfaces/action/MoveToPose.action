@@ -1,0 +1,22 @@
+# Move the arm so that the flange (panda_link8) reaches a target pose.
+
+# Goal
+geometry_msgs/PoseStamped target
+# true: straight-line Cartesian move (Pilz LIN), false: free-space move (OMPL)
+bool linear
+# if a straight-line plan fails, try the free-space planner for the same pose
+bool allow_free_space_fallback
+# velocity/acceleration scaling, 0 uses the server default for the move type
+float32 velocity_scaling
+# seconds per planning attempt, 0 uses the server default
+float32 timeout
+---
+# Result
+bool success
+int32 moveit_error_code
+string message
+---
+# Feedback
+# "planning_and_executing" or "falling_back_to_free_space"
+string state
+float32 elapsed

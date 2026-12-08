@@ -9,18 +9,18 @@ from moveit_msgs.action import MoveGroup
 from moveit_msgs.msg import (
     MotionPlanRequest,
     PlanningOptions,
-    PlanningScene,
     Constraints,
     PositionConstraint,
     OrientationConstraint,
     BoundingVolume,
     CollisionObject,
-    AttachedCollisionObject,
 )
 from moveit_msgs.srv import ApplyPlanningScene
 from control_msgs.action import GripperCommand
 from shape_msgs.msg import SolidPrimitive
-from geometry_msgs.msg import PoseStamped, Pose
+from geometry_msgs.msg import PoseStamped
+
+from manipulation_pipeline.scene import attached_object_scene, object_scene
 
 
 DOWN_ORIENTATION = (1.0, 0.0, 0.0, 0.0)  # flange pointing straight down
@@ -189,22 +189,8 @@ class PickPlaceNode(Node):
     # ---------- planning scene ----------
 
     def _add_object_to_scene(self, x, y, z):
-        obj = CollisionObject()
-        obj.header.frame_id = self.PLANNING_FRAME
-        obj.id = self.OBJECT_ID
-        box = SolidPrimitive()
-        box.type = SolidPrimitive.BOX
-        box.dimensions = [self.OBJECT_SIZE] * 3
-        pose = Pose()
-        pose.position.x, pose.position.y, pose.position.z = x, y, z
-        pose.orientation.w = 1.0
-        obj.primitives.append(box)
-        obj.primitive_poses.append(pose)
-        obj.operation = CollisionObject.ADD
-
-        scene = PlanningScene()
-        scene.is_diff = True
-        scene.world.collision_objects.append(obj)
+        scene = object_scene(
+            self.PLANNING_FRAME, self.OBJECT_ID, (x, y, z), self.OBJECT_SIZE)
         return self._apply_scene(scene, 'add-object')
 
     def _attach_object(self):
@@ -223,17 +209,8 @@ class PickPlaceNode(Node):
             self._attached_object_scene(CollisionObject.REMOVE), 'detach-object')
 
     def _attached_object_scene(self, operation):
-        attached = AttachedCollisionObject()
-        attached.link_name = self.HAND_LINK
-        attached.object.id = self.OBJECT_ID
-        attached.object.operation = operation
-        attached.touch_links = list(self.TOUCH_LINKS)
-
-        scene = PlanningScene()
-        scene.is_diff = True
-        scene.robot_state.is_diff = True
-        scene.robot_state.attached_collision_objects.append(attached)
-        return scene
+        return attached_object_scene(
+            self.HAND_LINK, self.OBJECT_ID, self.TOUCH_LINKS, operation)
 
     def _apply_scene(self, scene, description):
         if not self.scene_client.wait_for_service(timeout_sec=self.SCENE_TIMEOUT_SEC):
