@@ -1,0 +1,16 @@
+# Pick up a box-shaped object whose centre is published as a TF frame.
+
+# Goal
+string object_frame
+# edge length of the box in metres, 0 uses the server default (0.04)
+float32 object_size
+---
+# Result
+bool success
+string failed_step
+string message
+---
+# Feedback
+string current_step
+uint8 step_index
+uint8 step_count
