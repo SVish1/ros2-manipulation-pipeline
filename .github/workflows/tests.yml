@@ -1,0 +1,57 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    env:
+      IMAGE: ros2-manipulation:latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # The ROS 2 + MoveIt image is ~5 GB; make room on the runner first.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: ${{ env.IMAGE }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Unit tests and lint (colcon test)
+        run: |
+          docker run --rm -v "$PWD":/workspace "$IMAGE" bash -c '
+            export COLCON_LOG_PATH=/tmp/colcon_log &&
+            source /opt/ros/humble/setup.bash && cd /workspace &&
+            colcon build --build-base /tmp/build --install-base /tmp/install &&
+            colcon test --build-base /tmp/build --install-base /tmp/install \
+                        --test-result-base /tmp/test_results --event-handlers console_direct+ &&
+            colcon test-result --test-result-base /tmp/test_results --verbose'
+
+      - name: Robot Framework system tests
+        run: robot/run_tests_docker.sh
+
+      - name: Upload Robot Framework reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: robot-results
+          path: |
+            results/log.html
+            results/report.html
+            results/output.xml
+            results/ros_logs/
+          if-no-files-found: warn

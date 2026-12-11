@@ -7,7 +7,9 @@ A ROS 2 (Humble) manipulation pipeline that drives a **Franka Emika Panda** arm 
 ![Python](https://img.shields.io/badge/Python-3.10-3776AB?logo=python&logoColor=white)
 ![Docker](https://img.shields.io/badge/Docker-ready-2496ED?logo=docker&logoColor=white)
 ![OpenCV](https://img.shields.io/badge/OpenCV-vision-5C3EE8?logo=opencv&logoColor=white)
-![Tests](https://img.shields.io/badge/tests-45_unit_%2B_lint-brightgreen?logo=pytest&logoColor=white)
+[![tests](https://github.com/SVish1/ros2-manipulation-pipeline/actions/workflows/tests.yml/badge.svg)](https://github.com/SVish1/ros2-manipulation-pipeline/actions/workflows/tests.yml)
+![Unit tests](https://img.shields.io/badge/unit_tests-45_%2B_lint-brightgreen?logo=pytest&logoColor=white)
+![Robot Framework](https://img.shields.io/badge/Robot_Framework-7_system_tests-000000?logo=robotframework&logoColor=white)
 
 <p align="center">
   <img src="docs/media/pick_and_place.gif" alt="Panda arm picking up a cube and placing it on a platform in RViz" width="640">
@@ -29,7 +31,8 @@ A ROS 2 (Humble) manipulation pipeline that drives a **Franka Emika Panda** arm 
 - **Two planners, each where it fits:** OMPL handles large free-space moves. The **Pilz `LIN`** planner gives straight-line Cartesian descend and retreat moves next to the object. If a straight-line plan is rejected, the node automatically falls back to OMPL for the same target.
 - **Monitored execution:** every motion, gripper and planning-scene call has a timeout on both goal acceptance and result. If the result times out, the goal is actively cancelled so the arm never runs unsupervised.
 - **Automatic recovery:** when a motion fails, the arm returns to a safe home pose and retries. If retries run out, the sequence stops cleanly with a clear log message instead of continuing from an unknown state.
-- **Tested without a robot:** 26 pytest unit tests with mocked action servers, planning-scene service and TF buffer, plus clean ament `flake8`, `pep257` and copyright checks.
+- **Tested without a robot:** 45 pytest unit tests with mocked action servers, planning-scene service and TF buffer, plus clean ament `flake8`, `pep257` and copyright checks.
+- **System-tested in simulation:** a Robot Framework suite with my own Python keyword library starts the real MoveIt stack, injects faults (stalled and rejected goals, an unreachable target) and checks timeouts, recovery, perception accuracy and where the object ends up. Runs in Docker on every push via GitHub Actions.
 - **Reproducible environment:** a Dockerfile installs ROS 2 Humble, MoveIt 2, the Panda MoveIt config and ros2_control.
 
 ## Architecture
@@ -156,8 +159,31 @@ The action clients and service client are mocked, so the tests run without MoveI
 
 ```
 $ colcon test --packages-select manipulation_pipeline && colcon test-result --verbose
-Summary: 29 tests, 0 errors, 0 failures, 1 skipped
+Summary: 48 tests, 0 errors, 0 failures, 1 skipped
 ```
+
+### System tests with Robot Framework
+
+The unit tests mock MoveIt. The [Robot Framework suite](robot/pick_and_place.robot) does not: it launches the real MoveIt 2 + ros2_control simulation headless and runs the pipeline's nodes as real ROS processes. The keywords come from [`ManipulationLibrary.py`](robot/ManipulationLibrary.py), a Python library I wrote on top of `rclpy` (start a node, send a MoveIt or gripper goal, start a faulty action server, look up a TF frame, read MoveIt's planning scene).
+
+| Test | What it checks | Measured in the last run |
+|------|----------------|--------------------------|
+| Simulation accepts goals | Arm reaches a target, gripper opens | MoveIt `SUCCESS` |
+| Monitor cancels a goal that never finishes | A fake server accepts the goal and never answers; the node must time out and cancel it | Gave up after 2.00 s, cancel received |
+| Monitor fails fast on a rejected goal | No waiting for a timeout when a goal is rejected | Failed immediately |
+| Failed motion recovers to home | Unreachable target (1.5 m): exactly one move home, one retry, then failure | Arm 3 mm from home |
+| Missing object frame aborts | No perception running → exit code 1 before any motion | Exit 1, no motion sent |
+| Perception localises the object | Camera + detector `object` frame vs ground truth | 0.1 mm error |
+| Full pick and place | Exit code 0, **and** MoveIt's planning scene shows the object on the platform | 0.0 mm from target |
+
+The timeout and recovery tests call the node's own `_send_and_wait()` and `_move_with_recovery()` in-process, against real action servers over DDS. CI ([`tests.yml`](.github/workflows/tests.yml)) builds the Docker image, runs the unit tests and this suite on every push, and keeps `log.html`, `report.html` and every node's log as the `robot-results` artifact.
+
+**What I learned**
+
+- **Check the world, not the log.** My first demo logged "succeeded" for every step while the gripper went through the table. The end-to-end test therefore reads the object's final pose from MoveIt's planning scene instead of trusting the log line.
+- **Make sure a test can fail.** I deleted the line that cancels a timed-out goal and reran the suite: the timeout test failed with "The stalled goal was never cancelled". Without that check, a green run proves very little.
+- **Real middleware shows what mocks hide.** Against a real action server, the node's cancel arrives, but the server warns that its reply is never received: the node sends the cancel and moves on without confirming it. That's acceptable here, but it is the first thing I would change before running on hardware.
+- **CI needs a headless setup.** The stock MoveIt demo always starts RViz, so I added a [`sim.launch.py`](src/manipulation_pipeline/launch/sim.launch.py) with an `rviz:=false` option. The container runs as the host user and builds into `/tmp`, so test runs don't leave root-owned files in the repository.
 
 ## Getting started
 
@@ -176,10 +202,10 @@ colcon build
 source install/setup.bash
 ```
 
-### 3. Launch MoveIt 2 with the Panda demo
+### 3. Launch MoveIt 2 with the Panda
 
 ```bash
-ros2 launch moveit_resources_panda_moveit_config demo.launch.py
+ros2 launch manipulation_pipeline sim.launch.py            # add rviz:=false to run headless
 ```
 
 ### 4. Run the pipeline (in separate terminals)
@@ -205,20 +231,31 @@ Add an *Image* display for `/camera/color/image_raw` in RViz to see the camera v
 ### 5. Run the tests
 
 ```bash
+# unit tests and lint (inside the container)
 colcon test --packages-select manipulation_pipeline
 colcon test-result --verbose
+
+# Robot Framework system tests (from the host; starts its own container)
+IMAGE=ros2-manipulation robot/run_tests_docker.sh
+# reports: results/report.html and results/log.html; filter with e.g. --include timeout
 ```
 
 ## Tech stack
 
-**ROS 2 Humble** · **OpenCV** · **NumPy** · **MoveIt 2** (OMPL, Pilz industrial motion planner, planning scene) · **TF2** · **ros2_control** · **rclpy action and service clients** · **Python 3** · **pytest / unittest.mock** · **Docker** · **colcon / ament_python**
+**ROS 2 Humble** · **OpenCV** · **NumPy** · **MoveIt 2** (OMPL, Pilz industrial motion planner, planning scene) · **TF2** · **ros2_control** · **rclpy action and service clients** · **Python 3** · **pytest / unittest.mock** · **Robot Framework** · **Docker** · **GitHub Actions** · **colcon / ament_python**
 
 ## Project structure
 
 ```
 ros2-manipulation-pipeline/
 ├── Dockerfile
+├── .github/workflows/tests.yml     # CI: unit tests + Robot Framework suite on every push
 ├── docs/media/                     # demo GIF/MP4 and stills
+├── robot/
+│   ├── ManipulationLibrary.py      # Robot Framework keyword library (rclpy)
+│   ├── pick_and_place.robot        # system tests against the MoveIt simulation
+│   ├── run_tests_docker.sh         # run the suite in the Docker image (host / CI)
+│   └── run_in_container.sh         # build + run inside the container
 └── src/manipulation_pipeline/
     ├── manipulation_pipeline/
     │   ├── pick_place_node.py      # state machine, MoveIt goals, planning scene, recovery
@@ -226,6 +263,7 @@ ros2-manipulation-pipeline/
     │   ├── vision.py               # segmentation, top-face filter, deprojection, RGB-D renderer
     │   ├── synthetic_camera.py     # simulated RGB-D camera node
     │   └── object_detector.py      # vision node, publishes the object frame
+    ├── launch/sim.launch.py        # MoveIt 2 + ros2_control simulation, optional RViz
     ├── test/
     │   ├── test_pick_place_node.py # unit tests with mocked MoveIt interfaces
     │   ├── test_vision.py          # detection and 3D localisation accuracy
@@ -241,7 +279,7 @@ ros2-manipulation-pipeline/
 - Learned detection (for example YOLO) for objects that can't be found by colour, and yaw estimation for oriented grasps
 - Add the table and platform as collision objects too
 - Run on physics-based simulation (Gazebo or Isaac Sim) so the grasp is simulated physically, not just in the planning scene
-- Add a launch file that starts MoveIt, the scene and the pick-and-place node together
+- Extend `sim.launch.py` to also start the scene, perception and pick-and-place nodes
 
 ## License
 

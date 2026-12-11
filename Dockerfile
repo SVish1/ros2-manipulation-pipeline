@@ -14,7 +14,7 @@ RUN apt-get update && apt-get install -y \
     python3-opencv \
     && rm -rf /var/lib/apt/lists/*
 
-RUN pip3 install pytest
+RUN pip3 install pytest robotframework==7.1.1
 
 WORKDIR /workspace
 
